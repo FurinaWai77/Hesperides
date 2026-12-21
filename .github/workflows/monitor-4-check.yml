@@ -1,62 +1,68 @@
-name: Hesperides 临时复测
+name: Hesperides HTTP 结果核对
 on:
   push:
     branches: [ci/hesperides-monitor-4-20261221]
 permissions:
   contents: read
 jobs:
-  test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest]
-        node: ['22', '24', '26']
-        include:
-          - os: windows-latest
-            node: '24'
-          - os: macos-26-intel
-            node: '24'
-          - os: ubuntu-latest
-            node: '20'
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+  http-status:
+    name: 三个角色目录的 HTTP 响应分类（只读）
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
-          node-version: ${{ matrix.node }}
-      - run: node test/run.mjs
-  codeql:
-    name: 复核 CodeQL URL 主机名规则
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: github/codeql-action/init@v4
-        with:
-          languages: javascript-typescript
-          build-mode: none
-          config: |
-            query-filters:
-              - include:
-                  id: js/incomplete-url-substring-sanitization
-      - uses: github/codeql-action/analyze@v4
-        with:
-          upload: never
-          output: ${{ runner.temp }}/check-sarif
-      - name: 确认指定规则已运行且没有命中
+          node-version: '24'
+      - name: 各请求一次，记录状态与错误类别
         run: |
-          python3 - <<'PY'
-          import json,os,pathlib
-          target='js/incomplete-url-substring-sanitization'
-          files=list((pathlib.Path(os.environ['RUNNER_TEMP'])/'check-sarif').rglob('*.sarif'))
-          runs=[r for f in files for r in json.loads(f.read_text())['runs']]
-          rules=[rule['id'] for run in runs for t in [run['tool']['driver'],*run['tool'].get('extensions',[])] for rule in t.get('rules',[])]
-          matches=[r for run in runs for r in run.get('results',[]) if r.get('ruleId')==target]
-          print('SARIF files',len(files),'target present',target in rules,'matches',len(matches))
-          assert target in rules and not matches
-          PY
+          node --input-type=module <<'JS'
+          import { fetchText } from './src/core/io.mjs'
+          import { GACHABASE_CHANNELS, pageUrl } from './src/sources/gachabase/channels.mjs'
+          
+          // Only report fixed HTTP diagnostics, never the response body, cookies or client addresses.
+          const original = globalThis.fetch
+          globalThis.fetch = async (url, opts) => {
+            const res = await original(url, opts)
+            const h = res.headers
+            const ray = h.get('cf-ray')?.match(/^([a-f0-9]{16,32})(?:-[a-z]{3})?$/i)?.[1] || null
+            const entry = {
+              hostname: new URL(url).hostname,
+              time: new Date().toISOString(),
+              status: res.status,
+              redirected: res.redirected,
+              html: h.get('content-type')?.startsWith('text/html') || false,
+              cfRay: ray,
+              cfChallenge: h.get('cf-mitigated') === 'challenge',
+              retryAfter: h.has('retry-after'),
+              authRequested: h.has('www-authenticate')
+            }
+            if (!res.ok && res.body) {
+              let text = ''
+              for await (const block of res.body) {
+                text += new TextDecoder().decode(block)
+                if (text.length >= 32768) break
+              }
+              const plain = text.replace(/<(script|style)\b[^>]*>[^]*?<\/\1>/gi, ' ').replace(/<[^>]+>/g,' ').replace(/\s+/g,' ')
+              entry.errorCode = (h.get('cf-error-code') || '').match(/^1\d{3}$/)?.[0] ||
+                plain.match(/\berror(?: code)?\s*:?\s*(1\d{3})\b/i)?.[1] || null
+              entry.notice = {
+                checkingBrowser: /just a moment|checking your browser|verify you are human|performing security verification/i.test(plain),
+                blocked: /sorry, you have been blocked|access denied|request blocked/i.test(plain),
+                rateLimited: /rate limit|too many requests/i.test(plain),
+                region: /banned the country|not available in your (?:country|region)/i.test(plain),
+                ipBlocked: /banned your IP address|your IP (?:address )?has been blocked/i.test(plain)
+              }
+            }
+            console.log('HTTP-RESULT', JSON.stringify(entry))
+            return res
+          }
+          const channels = GACHABASE_CHANNELS.filter(c => c.page === 'character')
+          for (const {game, endpoint} of channels) {
+            const result = await fetchText(pageUrl(game,endpoint), { retries: 0 })
+            if (!result.status) throw new Error('No HTTP response for '+game)
+            await new Promise(resolve => setTimeout(resolve, 500))
+          }
+          JS

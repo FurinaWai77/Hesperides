@@ -8,7 +8,7 @@
  *
  * 判定只有三条：
  *   🔴 退出码非 0 / 有频道 failed / 频道没写进台账 → exit 1
- *   🟡 有频道 0 条 → 仍 exit 0，只在摘要里标出来
+ *   🟡 有频道未验证或 0 条 → 仍 exit 0，只在摘要里标出来
  *   🟢 其余正常，条数照表记录（`absent` = 上游 404，属正常状态，单列不判红）
  *
  * 产物一律写临时目录（不落仓库、不进 git）；CI 里额外写 step summary 与 markdown 供建 issue。
@@ -103,38 +103,55 @@ function readManifest (dataDir) {
   }
 }
 
-/** 汇总行：频道 → 状态与条数 */
-function buildRows (channels, manifest) {
+// 周报会直接发布为公开 Issue。只输出已知的错误分类，不透传响应正文或 URL。
+function reasonOf (entry) {
+  const error = String(entry.error || '')
+  const http = error.match(/\bHTTP (?:HTTP )?([1-5]\d{2})\b/)
+  if (http) return 'HTTP ' + http[1]
+  if (error.includes('timeout')) return '请求超时'
+  if (error.includes('fetch failed')) return '网络请求失败'
+  if (error.startsWith('chs 目录没有可验证的中文名称')) return '目录缺少可核实的简中名称'
+  if (error === '未验证 ID 来源') return error
+  if (entry.status === 'failed') return '抓取或解析失败'
+  return ''
+}
+
+/** 台账在失败、缺席和未验证时会保留旧数据，旧条数不能计为本次采集量。 */
+export function buildRows (channels, manifest) {
   const recorded = manifest?.channels || {}
-  return channels.map((channel) => {
-    const entry = recorded[channel.id]
+  return channels.map(({ id }) => {
+    const entry = recorded[id]
+    if (!entry?.status) return { id, status: 'missing', records: 0, reason: '缺少频道结果' }
+    const retained = ['failed', 'absent', 'unverified'].includes(entry.status)
     return {
-      id: channel.id,
-      status: entry ? String(entry.status || '') : 'missing',
-      records: entry ? Number(entry.records || 0) : 0
+      id,
+      status: entry.status,
+      records: retained ? 0 : Number(entry.records || 0),
+      reason: reasonOf(entry)
     }
   })
 }
 
-/**
- * 结论：三档判定
- *
- * 只有 `failed`（抓取失败）和 `missing`（没写进台账）算红；`absent` 是上游 404 的正常状态
- * （契约里有、线上没有，如 Lunaris 当前未发布的 `quest`），不应让监控变红——单列出来供人看。
- * @param {{exit: number, rows: object[]}} input
- * @returns {{level: 'red'|'yellow'|'green', broken: object[], empty: object[], absent: object[]}}
- */
+/** CLI 非零退出、失败和缺失优先判红。上游明确返回 404 的 absent 单列。 */
 export function verdictOf ({ exit, rows }) {
   const broken = rows.filter((row) => row.status === 'missing' || row.status === 'failed')
   const absent = rows.filter((row) => row.status === 'absent')
-  const empty = rows.filter((row) => !['missing', 'failed', 'absent'].includes(row.status) && row.records === 0)
-  if (exit !== 0 || broken.length) return { level: 'red', broken, empty, absent }
-  if (empty.length) return { level: 'yellow', broken, empty, absent }
-  return { level: 'green', broken, empty, absent }
+  const unverified = rows.filter((row) => row.status === 'unverified')
+  const empty = rows.filter((row) => ['ok', 'skipped'].includes(row.status) && row.records === 0)
+  const detail = { broken, empty, absent, unverified }
+  if (exit !== 0 || broken.length) return { ...detail, level: 'red' }
+  return { ...detail, level: unverified.length || empty.length ? 'yellow' : 'green' }
+}
+
+/** 只有明确拒绝访问时，和 fetchText 一样不重试。缺条目、CLI 异常或混合故障仍按原策略处理。 */
+export function shouldRetry (exit, rows) {
+  if (exit === 0) return false
+  const { broken } = verdictOf({ exit, rows })
+  return exit !== 1 || !broken.length || broken.some(row => row.reason !== 'HTTP 403')
 }
 
 /** markdown 摘要（step summary / issue 正文共用） */
-function renderMarkdown ({ scope, args, result, rows, verdict, dataDir }) {
+export function renderMarkdown ({ scope, result, rows, verdict, dataDir }) {
   const icon = { red: '🔴', yellow: '🟡', green: '🟢' }[verdict.level]
   const lines = [
     `${icon} **源监控（${scope}）** — 频道 ${rows.length}，条数合计 ${rows.reduce((sum, row) => sum + row.records, 0).toLocaleString()}，` +
@@ -143,11 +160,22 @@ function renderMarkdown ({ scope, args, result, rows, verdict, dataDir }) {
     `- 数据目录：\`${dataDir}\``,
     `- 完整重抓（\`--mode full\`，不带详情与图片）`
   ]
-  if (verdict.broken.length) lines.push(`- 异常频道：${verdict.broken.map((row) => `\`${row.id}\`(${row.status})`).join('、')}`)
+  const { GITHUB_SERVER_URL, GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT } = process.env
+  if (GITHUB_SERVER_URL && GITHUB_REPOSITORY && GITHUB_RUN_ID) {
+    const attempt = GITHUB_RUN_ATTEMPT ? '/attempts/' + GITHUB_RUN_ATTEMPT : ''
+    lines.push(`- [本次运行](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}${attempt})`)
+  }
+  if (verdict.broken.length) {
+    lines.push(`- 异常频道：${verdict.broken.map(row => `\`${row.id}\`(${row.reason})`).join('、')}`)
+    if (verdict.broken.some(row => row.reason === 'HTTP 403')) {
+      lines.push('- HTTP 403 表示该运行环境的请求被拒绝，尚未取得目录。请核对来源站的访问许可。')
+    }
+  }
   if (verdict.absent.length) lines.push(`- 上游 404（按 \`absent\` 记录，保留旧数据）：${verdict.absent.map((row) => `\`${row.id}\``).join('、')}`)
+  if (verdict.unverified.length) lines.push(`- 未验证（保留旧数据）：${verdict.unverified.map((row) => `\`${row.id}\``).join('、')}`)
   if (verdict.empty.length) lines.push(`- 0 条频道：${verdict.empty.map((row) => `\`${row.id}\``).join('、')}`)
-  lines.push('', '| 频道 | 状态 | 条数 |', '| --- | --- | --- |')
-  for (const row of rows) lines.push(`| \`${row.id}\` | ${row.status} | ${row.records} |`)
+  lines.push('', '| 频道 | 状态 | 本轮条数 | 说明 |', '| --- | --- | --- | --- |')
+  for (const row of rows) lines.push(`| \`${row.id}\` | ${row.status} | ${row.records} | ${row.reason} |`)
   return lines.join('\n')
 }
 
@@ -162,17 +190,15 @@ async function main () {
 
   console.log(`[monitor] scope=${args.scope} 频道 ${channels.length} 个，产物目录 ${dataDir}`)
   let result = runScrape({ channels, dataDir, timeoutMs: args.timeoutMs })
-  // 网络抖动兜底：整体失败时等 30 秒重跑一次（只重试一次，避免把上游当靶子）
-  if (result.exit !== 0) {
+  let rows = buildRows(channels, readManifest(dataDir))
+  if (shouldRetry(result.exit, rows)) {
     console.log(`[monitor] 首轮失败（exit ${result.exit}），30 秒后重试一次`)
     await new Promise((resolve) => setTimeout(resolve, 30000))
     result = runScrape({ channels, dataDir, timeoutMs: args.timeoutMs })
+    rows = buildRows(channels, readManifest(dataDir))
   }
-
-  const manifest = readManifest(dataDir)
-  const rows = buildRows(channels, manifest)
   const verdict = verdictOf({ exit: result.exit, rows })
-  const markdown = renderMarkdown({ scope: args.scope, args, result, rows, verdict, dataDir })
+  const markdown = renderMarkdown({ scope: args.scope, result, rows, verdict, dataDir })
   const summary = {
     scope: args.scope,
     channels: rows.length,
@@ -183,6 +209,7 @@ async function main () {
     broken: verdict.broken.map((row) => row.id),
     empty: verdict.empty.map((row) => row.id),
     absent: verdict.absent.map((row) => row.id),
+    unverified: verdict.unverified.map((row) => row.id),
     rows
   }
 

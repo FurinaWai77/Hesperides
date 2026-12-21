@@ -168,6 +168,7 @@ const before = record(gi, fire.id)
 const previous = meta(gi)
 for (const [reason, response, status] of [
   ['404', { ok: false, status: 404 }, 'absent'],
+  ['403', { ok: false, status: 403 }, 'failed'],
   ['503', { ok: false, status: 503 }, 'failed'],
   ['重复 ID', page('gi', { entries: [fire, fire] }), 'failed'],
   ['空目录', page('gi', { entries: [] }), 'failed'],

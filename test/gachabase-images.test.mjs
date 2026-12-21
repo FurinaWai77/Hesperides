@@ -49,9 +49,11 @@ await run('拒绝资源名、跨游戏、外站、静态导航、音频和无效
     gameId: 'zzz', source, pageKey: 'character', recordId: 1,
     record: { icon: '<IconMap:Icon_Normal>', refs: { assets: { 1: null } }, unrelated: icons.zzz }
   }), [])
+  const avatarHosts = new Set(['static.nanoka.cc', 'api.lunaris.moe', 'img.alioth.wiki'])
   for (const name of ['nanoka', 'alioth', 'lunaris', 'gensri']) {
     const urls = buildImageCandidates('gi', name, 'character', 'UI_AvatarIcon_Ayaka', 1, 'icon')
-    assert.ok(urls.length && urls.every(url => !url.includes('gachabase.net')))
+    assert.ok(urls.length > 0, name)
+    for (const url of urls) assert.ok(avatarHosts.has(new URL(url).hostname), url)
   }
 })
 

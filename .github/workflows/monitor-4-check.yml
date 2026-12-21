@@ -1,13 +1,45 @@
-name: 复核源监控异常
+name: Hesperides 临时复测
 on:
   push:
     branches: [ci/hesperides-monitor-4-20261221]
 permissions:
   contents: read
 jobs:
-  probe:
+  codeql:
+    name: 复核 CodeQL URL 主机名规则
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: javascript-typescript
+          build-mode: none
+          config: |
+            query-filters:
+              - include:
+                  id: js/incomplete-url-substring-sanitization
+      - uses: github/codeql-action/analyze@v4
+        with:
+          upload: never
+          output: ${{ runner.temp }}/check-sarif
+      - name: 确认指定规则已运行且没有命中
+        run: |
+          python3 - <<'PY'
+          import json,os,pathlib
+          target='js/incomplete-url-substring-sanitization'
+          files=list((pathlib.Path(os.environ['RUNNER_TEMP'])/'check-sarif').rglob('*.sarif'))
+          runs=[r for f in files for r in json.loads(f.read_text())['runs']]
+          rules=[rule['id'] for run in runs for t in [run['tool']['driver'],*run['tool'].get('extensions',[])] for rule in t.get('rules',[])]
+          matches=[r for run in runs for r in run.get('results',[]) if r.get('ruleId')==target]
+          print('SARIF files',len(files),'target present',target in rules,'matches',len(matches))
+          assert target in rules and not matches
+          PY
+  images:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
         with:
@@ -15,20 +47,4 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
-      - name: 按原 CLI 检查任务与三款游戏的角色目录
-        run: |
-          cat > "$RUNNER_TEMP/observe.mjs" <<'JS'
-          const original = globalThis.fetch
-          globalThis.fetch = async (url, opts) => {
-            const { hostname } = new URL(url)
-            try {
-              const r = await original(url, opts)
-              console.log('GET', hostname, r.status, 'redirected', r.redirected, 'type', (r.headers.get('content-type') || '').split(';')[0].replace(/[^a-z0-9+./-]/gi, '').slice(0,60))
-              return r
-            } catch (error) {
-              console.log('GET', hostname, error.name, error.cause?.code)
-              throw error
-            }
-          }
-          JS
-          node --import "$RUNNER_TEMP/observe.mjs" src/cli.mjs --channels lunaris:gi:quest,gachabase:gi:character,gachabase:hsr:character,gachabase:zzz:character --mode full --data-dir "$RUNNER_TEMP/records"
+      - run: node test/run.mjs --filter=images

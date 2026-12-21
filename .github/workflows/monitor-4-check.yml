@@ -1,0 +1,34 @@
+name: 复核源监控异常
+on:
+  push:
+    branches: [ci/hesperides-monitor-4-20261221]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - name: 按原 CLI 检查任务与三款游戏的角色目录
+        run: |
+          cat > "$RUNNER_TEMP/observe.mjs" <<'JS'
+          const original = globalThis.fetch
+          globalThis.fetch = async (url, opts) => {
+            const { hostname } = new URL(url)
+            try {
+              const r = await original(url, opts)
+              console.log('GET', hostname, r.status, 'redirected', r.redirected, 'type', (r.headers.get('content-type') || '').split(';')[0].replace(/[^a-z0-9+./-]/gi, '').slice(0,60))
+              return r
+            } catch (error) {
+              console.log('GET', hostname, error.name, error.cause?.code)
+              throw error
+            }
+          }
+          JS
+          node --import "$RUNNER_TEMP/observe.mjs" src/cli.mjs --channels lunaris:gi:quest,gachabase:gi:character,gachabase:hsr:character,gachabase:zzz:character --mode full --data-dir "$RUNNER_TEMP/records"

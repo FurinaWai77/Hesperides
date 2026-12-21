@@ -75,9 +75,20 @@ console.log('=== 来源拒绝、目录缺席与简中未验证 ===')
     verdict.broken[0].id === ids[1] && verdict.broken[0].reason === 'HTTP 403')
   const report = renderMarkdown({ scope: 'all', result: { exit: 1, seconds: 2 }, rows, verdict, dataDir })
   check('报告可区分拒绝与缺席', report.includes('HTTP 403') && report.includes('HTTP 404'))
-  check('只有 403 不重复全抓', !shouldRetry(1, rows))
-  check('混合故障、部分失败、缺失保留重试', shouldRetry(1, [...rows, row('more', 'failed', 0)]) &&
-    shouldRetry(1, [row('partial', 'ok', 5)]) && shouldRetry(1, [...rows, row('missing', 'missing', 0)]))
+  const failed = { exit: 1 }
+  check('只有目录 403 不重复全抓', !shouldRetry(failed, rows))
+  check('混合故障、部分失败、缺失和中断保留重试', shouldRetry(failed, [...rows, row('more', 'failed', 0)]) &&
+    shouldRetry(failed, [row('partial', 'ok', 5)]) && shouldRetry(failed, [...rows, row('missing', 'missing', 0)]) &&
+    shouldRetry({ ...failed, interrupted: true }, rows))
+  for (const [status, error] of [
+    ['ok', '条目 102 失败 HTTP 503'],
+    ['ok', '条目 102 失败 HTTP 0 invalid json'],
+    ['failed', '条目 101 失败 HTTP 403']
+  ]) {
+    const [entry] = buildRows([{ id: 'item' }], { channels: { item: { status, error } } })
+    check(`目录拒绝与条目故障并存时仍重试：${error}`, entry.reason && !entry.catalogDenied &&
+      shouldRetry(failed, [...rows, entry]))
+  }
 }
 {
   const channels = [{ id: 'book' }, { id: 'quest' }, { id: 'item' }, { id: 'failed' }]

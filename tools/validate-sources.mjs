@@ -89,8 +89,7 @@ function runScrape ({ channels, dataDir, timeoutMs }) {
   return {
     exit: child.status ?? 1,
     seconds: Math.round((Date.now() - startedAt) / 1000),
-    stdout: child.stdout || '',
-    stderr: child.stderr || ''
+    interrupted: Boolean(child.error || child.signal)
   }
 }
 
@@ -107,6 +106,7 @@ function readManifest (dataDir) {
 function reasonOf (entry) {
   const error = String(entry.error || '')
   const http = error.match(/\bHTTP (?:HTTP )?([1-5]\d{2})\b/)
+  if (entry.status === 'ok' && error) return http ? '部分条目失败 HTTP ' + http[1] : '部分条目失败'
   if (http) return 'HTTP ' + http[1]
   if (error.includes('timeout')) return '请求超时'
   if (error.includes('fetch failed')) return '网络请求失败'
@@ -127,7 +127,9 @@ export function buildRows (channels, manifest) {
       id,
       status: entry.status,
       records: retained ? 0 : Number(entry.records || 0),
-      reason: reasonOf(entry)
+      reason: reasonOf(entry),
+      // 条目级错误只记录第一条，不能据此判断整份目录都被拒绝。
+      ...(entry.status === 'failed' && entry.error === '目录失败 HTTP 403' && { catalogDenied: true })
     }
   })
 }
@@ -144,10 +146,11 @@ export function verdictOf ({ exit, rows }) {
 }
 
 /** 只有明确拒绝访问时，和 fetchText 一样不重试。缺条目、CLI 异常或混合故障仍按原策略处理。 */
-export function shouldRetry (exit, rows) {
+export function shouldRetry ({ exit, interrupted }, rows) {
   if (exit === 0) return false
+  if (interrupted || rows.some(row => row.status === 'ok' && row.reason)) return true
   const { broken } = verdictOf({ exit, rows })
-  return exit !== 1 || !broken.length || broken.some(row => row.reason !== 'HTTP 403')
+  return exit !== 1 || !broken.length || broken.some(row => !row.catalogDenied)
 }
 
 /** markdown 摘要（step summary / issue 正文共用） */
@@ -167,7 +170,7 @@ export function renderMarkdown ({ scope, result, rows, verdict, dataDir }) {
   }
   if (verdict.broken.length) {
     lines.push(`- 异常频道：${verdict.broken.map(row => `\`${row.id}\`(${row.reason})`).join('、')}`)
-    if (verdict.broken.some(row => row.reason === 'HTTP 403')) {
+    if (verdict.broken.some(row => row.catalogDenied)) {
       lines.push('- HTTP 403 表示该运行环境的请求被拒绝，尚未取得目录。请核对来源站的访问许可。')
     }
   }
@@ -191,7 +194,7 @@ async function main () {
   console.log(`[monitor] scope=${args.scope} 频道 ${channels.length} 个，产物目录 ${dataDir}`)
   let result = runScrape({ channels, dataDir, timeoutMs: args.timeoutMs })
   let rows = buildRows(channels, readManifest(dataDir))
-  if (shouldRetry(result.exit, rows)) {
+  if (shouldRetry(result, rows)) {
     console.log(`[monitor] 首轮失败（exit ${result.exit}），30 秒后重试一次`)
     await new Promise((resolve) => setTimeout(resolve, 30000))
     result = runScrape({ channels, dataDir, timeoutMs: args.timeoutMs })

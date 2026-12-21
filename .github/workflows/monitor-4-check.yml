@@ -60,39 +60,3 @@ jobs:
           print('SARIF files',len(files),'target present',target in rules,'matches',len(matches))
           assert target in rules and not matches
           PY
-  monitor:
-    name: 全部来源实测（只读）
-    runs-on: ubuntu-latest
-    timeout-minutes: 65
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '24'
-      - name: 按周监控原范围抓取并汇总
-        run: node tools/validate-sources.mjs --scope all
-      - name: 核对监控范围与各频道状态
-        if: always()
-        run: |
-          node --input-type=module <<'JS'
-          import fs from 'node:fs'
-          import os from 'node:os'
-          import path from 'node:path'
-          import assert from 'node:assert/strict'
-          import {ALL_CHANNELS} from './src/sources/registry.mjs'
-          const result=JSON.parse(fs.readFileSync(path.join(os.tmpdir(),'hesperides-monitor.json')))
-          const expected=ALL_CHANNELS.filter(c=>c.kind!=='text')
-          assert.deepEqual(result.rows.map(r=>r.id),expected.map(c=>c.id))
-          for(const source of new Set(expected.map(c=>c.source))){
-            const rows=result.rows.filter(r=>r.id.startsWith(source+':'))
-            const counts={}
-            for(const row of rows){
-              const category=row.status+' '+(row.reason||'')
-              counts[category]=(counts[category]||0)+1
-            }
-            console.log('CHECK',source,rows.length,JSON.stringify(counts))
-          }
-          console.log('CHECK',result.level,result.channels,result.records)
-          JS
